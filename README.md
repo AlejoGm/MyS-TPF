@@ -1,6 +1,6 @@
 # TP final MyS — ALU de 32 bits como periférico AXI4-Lite (Arty Z7-10, Vivado/SDK 2018.1)
 
-Alejo García · CESE · Microarquitecturas y Softcores
+Ing. Alejo García Mata · CESE · Microarquitecturas y Softcores
 
 ## Contenido
 
