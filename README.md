@@ -14,7 +14,7 @@ Ing. Alejo García Mata · CESE · Microarquitecturas y Softcores
 | `vivado/` | Block design (`system.bd`), bitstream (`system_wrapper.bit`) y hardware exportado (`system.hdf`). |
 | `informe/` | Informe en LaTeX (`informe.tex`) y compilado (`informe.pdf`). Las figuras están en `capturas/`. |
 | `capturas/` | Capturas de simulación, Vivado y la placa que usa el informe. |
-| `presentacion/` | Guion del video (`guion.md`) y vista general de las diapositivas. |
+| `presentacion/` | Vista general de las diapositivas. |
 
 ## Mapa de registros (base 0x43C0_0000)
 
