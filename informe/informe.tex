@@ -1,0 +1,536 @@
+% informe.tex - Informe del TP final de Microarquitecturas y Softcores (CESE)
+% Compilar desde esta carpeta:  pdflatex informe.tex  (dos veces, por las referencias)
+% Las figuras se toman de ../capturas/
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[spanish,es-tabla,es-nodecimaldot,es-noshorthands,es-nolists]{babel}
+\usepackage{float}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,shapes.geometric,babel}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{../capturas/}}
+
+\definecolor{gris}{gray}{0.45}
+\definecolor{fondo}{gray}{0.96}
+\lstset{
+  basicstyle=\ttfamily\small, backgroundcolor=\color{fondo}, frame=single, rulecolor=\color{gray!40},
+  columns=fullflexible, keepspaces=true, showstringspaces=false,
+  commentstyle=\color{gris}\itshape, keywordstyle=\bfseries, breaklines=true,
+  literate={á}{{\'a}}1 {é}{{\'e}}1 {í}{{\'i}}1 {ó}{{\'o}}1 {ú}{{\'u}}1 {ñ}{{\~n}}1
+}
+\newcommand{\hex}[1]{\texttt{#1}}
+
+\begin{document}
+
+% ---------------------------------------------------------------- Carátula
+\begin{titlepage}
+  \centering
+  \vspace*{3cm}
+  {\large Carrera de Especialización en Sistemas Embebidos (CESE)\par}
+  {\large Microarquitecturas y Softcores\par}
+  \vspace{2cm}
+  {\LARGE\bfseries Trabajo Práctico Final\par}
+  \vspace{0.6cm}
+  {\Large ALU de 32 bits como IP core AXI4-Lite\\ en un Zynq-7000\par}
+  \vspace{2.5cm}
+  {\large Alejo García\par}
+  \vspace{0.4cm}
+  {Diciembre de 2026\par}
+  \vfill
+  {\small Placa: Digilent Arty Z7-10 (\texttt{xc7z010clg400-1}), remota en el servidor de la cátedra\\
+   Herramientas: Vivado y SDK 2018.1}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+% ---------------------------------------------------------------- 1
+\section{Qué se implementó}
+
+Se tomó la ALU combinacional de 32 bits desarrollada en la materia Circuitos Lógicos Programables y se la
+convirtió en un \emph{IP core} con interfaz esclava AXI4-Lite. El IP se conectó al procesador ARM Cortex-A9
+del Zynq (PS) a través del puerto \texttt{M\_AXI\_GP0}, y una aplicación en C que corre sin sistema operativo
+en el procesador le manda operandos, lee los resultados y los compara con un modelo de referencia escrito en C.
+
+El trabajo cubre todo el flujo pedido:
+\begin{enumerate}
+  \item simulación de la ALU sola (componente) y del IP completo con su bus AXI (bloque principal);
+  \item síntesis e implementación hasta el \emph{bitstream}, con análisis de timing y de recursos;
+  \item validación en la placa remota con 10\,013 casos;
+  \item una medición en la placa del tiempo por operación, hardware contra software, que se usa para
+        la conclusión.
+\end{enumerate}
+
+\subsection{La ALU}
+
+Es puramente combinacional y tiene el ancho como parámetro (\texttt{generic N}, 32 en este diseño). Recibe dos
+operandos \texttt{A} y \texttt{B}, un código de operación \texttt{OP} de 4 bits, y entrega el resultado
+\texttt{Y} y cuatro flags.
+
+\begin{table}[H]
+  \centering
+  \begin{tabular}{@{}clll@{}}
+    \toprule
+    \textbf{OP} & \textbf{Operación} & \textbf{Resultado} & \textbf{C y V} \\
+    \midrule
+    0000 & ADD  & $A + B$                                & acarreo; desborde con signo \\
+    0001 & SUB  & $A - B$                                & C = 1 si \emph{no} hubo préstamo; desborde \\
+    0010 & AND  & $A \wedge B$                           & 0 \\
+    0011 & OR   & $A \vee B$                             & 0 \\
+    0100 & XOR  & $A \oplus B$                           & 0 \\
+    0101 & SLL  & $A$ desplazado a la izquierda           & 0 \\
+    0110 & SRL  & $A$ desplazado a la derecha (lógico)    & 0 \\
+    0111 & SRA  & $A$ desplazado a la derecha (aritmético)& 0 \\
+    1000 & SLT  & 1 si $A < B$ con signo, si no 0         & 0 \\
+    1001 & SLTU & 1 si $A < B$ sin signo, si no 0         & 0 \\
+    otro & ---  & 0                                       & 0 \\
+    \bottomrule
+  \end{tabular}
+  \caption{Operaciones de la ALU. En los desplazamientos se usan los 5 bits bajos de \texttt{B}.}
+  \label{tab:ops}
+\end{table}
+
+Los flags son: \textbf{N} (negativo, el bit 31 de Y), \textbf{Z} (Y vale cero), \textbf{C} (acarreo) y
+\textbf{V} (desborde con signo). La suma y la resta se calculan con un bit extra
+(\texttt{unsigned('0' \& A) + unsigned('0' \& B)}), y ese bit es el acarreo. La resta se hace como
+$A + \overline{B} + 1$, por eso su acarreo vale 1 cuando \emph{no} hay préstamo, igual que en ARM.
+
+\subsection{El IP AXI4-Lite y el mapa de registros}
+
+El esqueleto del IP se generó con \emph{Create and Package New IP} (esclavo AXI4-Lite de 32 bits con 4
+registros). Dentro del archivo \texttt{alu\_ip\_v1\_0\_S00\_AXI.vhd} se instanció la ALU, se conectaron sus
+entradas a los registros y se modificó el multiplexor de lectura. El mapa quedó así:
+
+\begin{table}[H]
+  \centering
+  \begin{tabular}{@{}lll@{}}
+    \toprule
+    \textbf{Offset} & \textbf{Escritura} & \textbf{Lectura} \\
+    \midrule
+    \hex{0x00} & operando A (\texttt{slv\_reg0})          & A (relectura) \\
+    \hex{0x04} & operando B (\texttt{slv\_reg1})          & B (relectura) \\
+    \hex{0x08} & OP en los bits 3..0 (\texttt{slv\_reg2}) & flags: bit 3 = N, 2 = Z, 1 = C, 0 = V; resto en 0 \\
+    \hex{0x0C} & sin uso                                   & resultado Y \\
+    \bottomrule
+  \end{tabular}
+  \caption{Mapa de registros del IP (base \hex{0x43C0\_0000}).}
+  \label{tab:regs}
+\end{table}
+
+La dirección \hex{0x08} funciona como un registro de \emph{comando y estado}: al escribirla se da la orden (qué
+operación hacer) y al leerla se obtiene el estado (los flags). Es el mismo criterio que usan muchos periféricos,
+por ejemplo la UART 16550, donde una misma dirección es el registro de transmisión al escribir y el de recepción
+al leer. Así el diseño entra en los 4 registros que genera el asistente. La contrapartida es que el OP no se
+puede releer; para este uso no hace falta, porque el software siempre sabe qué operación pidió.
+
+La salida de la ALU se conecta \textbf{sin registrar} al multiplexor de lectura: el resultado está disponible en
+el mismo ciclo en que cambian los operandos. Esto fue posible porque el diseño cierra timing a 100\,MHz con
+margen (sección~\ref{sec:timing}). El código propio agregado al IP es este:
+
+\begin{lstlisting}[language=VHDL]
+alu_OP <= slv_reg2(3 downto 0);          -- solo los 4 bits bajos de 0x08
+
+-- multiplexor de lectura (dentro del process que genera el asistente)
+when b"10" => reg_data_out <= x"0000000" & alu_flags;   -- 0x08: flags
+when b"11" => reg_data_out <= alu_Y;                    -- 0x0C: resultado
+
+alu_inst : entity work.alu
+  generic map ( N => C_S_AXI_DATA_WIDTH )
+  port map ( A => alu_A, B => alu_B, OP => alu_OP, Y => alu_Y,
+             Nf => alu_flags(3), Z => alu_flags(2),
+             C  => alu_flags(1), V => alu_flags(0) );
+\end{lstlisting}
+
+\subsection{Software}
+
+La aplicación \texttt{alu\_app.c} es un programa \emph{standalone} hecho en el SDK. Desde el procesador el IP
+es memoria: operar la ALU es escribir y leer direcciones. La función central es:
+
+\begin{lstlisting}[language=C]
+static void alu_hw(u32 a, u32 b, u32 op, u32 *y, u32 *flags)
+{
+    ALU_IP_mWriteReg(ALU_BASE, REG_A,  a);       /* 0x00 */
+    ALU_IP_mWriteReg(ALU_BASE, REG_B,  b);       /* 0x04 */
+    ALU_IP_mWriteReg(ALU_BASE, REG_OP, op);      /* 0x08 */
+    *y     = ALU_IP_mReadReg(ALU_BASE, REG_Y);         /* 0x0C */
+    *flags = ALU_IP_mReadReg(ALU_BASE, REG_OP) & 0xF;  /* 0x08 */
+}
+\end{lstlisting}
+
+El programa ejecuta 13 casos fijos (al menos uno por operación, más un OP inválido) y 10\,000 casos
+pseudoaleatorios generados con un \emph{xorshift} de semilla fija, de modo que la corrida es repetible. Los
+casos aleatorios recorren los 16 valores posibles de OP, incluidos los inválidos. Cada resultado del hardware se
+compara contra \texttt{alu\_ref()}, un modelo en C que calcula Y y los cuatro flags con las mismas reglas que el
+VHDL.
+
+% ---------------------------------------------------------------- 2
+\section{Diagramas en bloques}
+
+\subsection{Sistema}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    font=\small, >={Stealth[length=2.2mm]},
+    blq/.style={draw, rounded corners=2pt, align=center, minimum height=1.2cm, fill=#1},
+    blq/.default=white]
+  \node[blq=blue!6, minimum width=3.6cm, minimum height=2.6cm] (ps)
+    {\textbf{PS (Zynq)}\\Cortex-A9, 650 MHz\\DDR $\cdot$ UART0\\FCLK\_CLK0 = 100 MHz};
+  \node[blq=gray!8, right=2.6cm of ps, minimum width=2.6cm] (ic) {AXI\\Interconnect};
+  \node[blq=orange!12, right=2.0cm of ic, minimum width=3cm, minimum height=1.6cm] (ip)
+    {\textbf{alu\_ip\_0}\\\hex{0x43C0\_0000}\\(64 KB)};
+  \node[blq=gray!8, below=0.9cm of ic, minimum width=2.6cm] (rst) {Processor\\System Reset};
+  \draw[->, thick] (ps.east) -- node[above, font=\scriptsize, pos=0.4]{M\_AXI\_GP0} (ic.west);
+  \draw[->, thick] (ic.east) -- node[above, font=\scriptsize]{AXI4-Lite} (ip.west);
+  \draw[->] (ps.south) |- node[pos=0.75, below]{FCLK\_RESET0\_N} (rst.west);
+  \draw[->] (rst.east) -| node[pos=0.25, below]{aresetn} (ip.south);
+  \node[draw, dashed, rounded corners, fit=(ic)(ip)(rst), inner sep=0.35cm,
+        label={[gris]above right:PL (FPGA)}] {};
+\end{tikzpicture}
+\caption{Sistema armado en el block design. Todo el PL corre con FCLK\_CLK0 = 100\,MHz.}
+\label{fig:sistema}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{block_design_system.png}
+  \caption{Block design \texttt{system} en Vivado.}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.75\linewidth]{address_editor.png}
+  \caption{Address Editor: el IP queda en \hex{0x43C0\_0000} con un rango de 64\,KB.}
+\end{figure}
+
+\subsection{Interior del IP}
+
+\begin{figure}[H]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+    font=\small, >={Stealth[length=2.2mm]},
+    reg/.style={draw, fill=blue!6, minimum width=2.6cm, minimum height=0.75cm, align=center},
+    alu/.style={draw, fill=orange!12, minimum width=2.2cm, minimum height=3.3cm, align=center},
+    mux/.style={draw, fill=gray!8, rounded corners=6pt,
+                minimum height=3.6cm, minimum width=1.2cm}]
+  \node[draw, fill=gray!8, minimum height=4.4cm, minimum width=1.6cm, align=center] (wr)
+    {Lógica\\de\\escritura\\AXI\\(AW, W, B)};
+  \node[reg, right=1.0cm of wr, yshift=1.55cm] (r0) {slv\_reg0 \hfill A\\\hex{0x00}};
+  \node[reg, below=0.25cm of r0] (r1) {slv\_reg1 \hfill B\\\hex{0x04}};
+  \node[reg, below=0.25cm of r1] (r2) {slv\_reg2 \hfill OP\\\hex{0x08}};
+  \node[reg, below=0.25cm of r2, fill=gray!5, text=gris] (r3) {slv\_reg3\\(sin uso)};
+  \node[alu, right=1.3cm of r1, yshift=-0.45cm] (alu) {\textbf{ALU}\\N = 32\\(combina-\\cional)};
+  \node[mux, right=1.5cm of alu] (mx) {};
+  \node[align=center, font=\scriptsize] at (mx.center) {mux\\de\\lectura};
+  \node[draw, fill=gray!8, right=0.8cm of mx, minimum height=1.6cm, align=center] (rd)
+    {axi\_rdata\\(registro)};
+  \draw[->] (wr.east |- r0) -- (r0.west);
+  \draw[->] (wr.east |- r1) -- (r1.west);
+  \draw[->] (wr.east |- r2) -- (r2.west);
+  \draw[->] (wr.east |- r3) -- (r3.west);
+  \draw[->] (r0.east) -- ++(0.5,0) |- ($(alu.west)+(0,0.9)$) node[pos=0.8,above]{A};
+  \draw[->] (r1.east) -- ++(0.3,0) |- ($(alu.west)+(0,0.1)$) node[pos=0.8,above]{B};
+  \draw[->] (r2.east) -- ++(0.3,0) |- ($(alu.west)+(0,-0.8)$) node[pos=0.75,above,font=\scriptsize]{OP};
+  \draw[->] ($(alu.east)+(0,0.5)$) -- node[above]{Y} ($(mx.west)+(0,0.5)$);
+  \draw[->] ($(alu.east)+(0,-0.5)$) -- node[below]{NZCV} ($(mx.west)+(0,-0.5)$);
+  \draw[->] (r0.north) -- ++(0,0.35) -| ($(mx.west)+(-0.35,1.35)$) -- ($(mx.west)+(0,1.35)$);
+  \node[gris, font=\scriptsize] at ($(mx.west)+(-1.7,2.15)$) {relectura de A y B};
+  \draw[->] (mx.east) -- (rd.west);
+  \draw[->] (rd.east) -- ++(0.6,0) node[right]{RDATA};
+  \node[font=\scriptsize, align=left, below=0.35cm of mx, xshift=0.5cm] {00: A \quad 01: B\\10: 0\ldots0 \& NZCV\\11: Y};
+\end{tikzpicture}%
+}
+\caption{Interior de \texttt{alu\_ip}. Lo agregado al esqueleto del asistente es la ALU, la
+conexión de \texttt{slv\_reg2(3:0)} a OP y las entradas 10 y 11 del multiplexor de lectura. La salida de la
+ALU no se registra: el único registro del camino es \texttt{axi\_rdata}, que ya traía el asistente.}
+\label{fig:ip}
+\end{figure}
+
+\clearpage
+% ---------------------------------------------------------------- 3
+\section{Simulaciones}
+
+Se simularon por separado el componente (la ALU) y el bloque principal (el IP completo con su interfaz AXI),
+con XSim de Vivado 2018.1. Ambos testbenches se escribieron como \emph{autoverificables}: comparan cada salida
+con el valor esperado y al final informan la cantidad de errores, de modo que no hace falta revisar las ondas a
+ojo para saber si el diseño está bien.
+
+\subsection{La ALU sola}
+
+El testbench \texttt{alu\_tb.vhd} es genérico en N. Tiene 37 casos dirigidos armados en función de N (bordes
+de acarreo y desborde, desplazamientos de 0 y de N$-$1, SLT y SLTU en los dos sentidos, OP inválido, C = 0 en
+operaciones lógicas) y 2000 casos aleatorios sobre los 16 valores de OP, comparados contra un modelo de
+referencia escrito en el propio testbench. Resultado: \textbf{2037 casos, 0 fallas}, tanto con N = 32 como con
+N = 8.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{alu_sim_ondas_0-130ns.png}
+  \caption{Primeros casos dirigidos (N = 32). Por ejemplo, a 0\,ns: \hex{7FFFFFFF} + 1 = \hex{80000000} con
+  V = 1 y N = 1; a 10\,ns: \hex{C0000000} + \hex{C0000000} = \hex{80000000} con C = 1.}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.85\linewidth]{alu_sim_consola.png}
+  \caption{Consola de XSim: 37 dirigidos y 2037 en total, sin fallas.}
+\end{figure}
+
+\subsection{El IP completo con el bus AXI4-Lite}
+
+El testbench \texttt{alu\_ip\_tb.vhd} instancia \texttt{alu\_ip\_v1\_0}, con los mismos archivos VHDL que se
+empaquetaron en el IP y que están en el bitstream, y hace el papel del procesador: maneja las señales de
+entrada del esclavo AXI y observa sus respuestas. Para eso tiene dos procedimientos que respetan el
+\emph{handshake} de AXI (una transferencia ocurre en el flanco de reloj en que VALID y READY valen 1 a la vez):
+
+\begin{itemize}
+  \item \texttt{axi\_write(dir, dato)}: sube \texttt{awvalid} y \texttt{wvalid}, espera \texttt{awready} y
+        \texttt{wready}, y luego la respuesta \texttt{bvalid}, comprobando \texttt{bresp} = OKAY;
+  \item \texttt{axi\_read(dir, dato)}: sube \texttt{arvalid}, espera \texttt{arready} y luego
+        \texttt{rvalid}, toma \texttt{rdata} y comprueba \texttt{rresp} = OKAY.
+\end{itemize}
+
+Sobre ellos, \texttt{operacion()} hace lo mismo que \texttt{alu\_hw()} en el C: escribe A, B y OP, y lee los
+flags y el resultado. Se verifican la relectura de A y B, la escritura parcial con \texttt{WSTRB} = 0001, que
+escribir \hex{0x0C} no altera Y, 12 operaciones (con los bordes de C, V, N y Z) y que los bits altos de OP se
+ignoran. Resultado: \textbf{28 chequeos, 0 errores}.
+
+\begin{lstlisting}
+Note: RESUMEN alu_ip_tb: 28 chequeos, 0 errores
+Note: Todas las pruebas AXI completadas correctamente
+\end{lstlisting}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{alu_ip_axi_ondas_ADD_ovf.png}
+  \caption{Una operación completa por el bus: ADD \hex{7FFFFFFF} + 1. Las tres escrituras (canales AW, W y B)
+  cargan A, B y OP; en cuanto cambian los operandos, la ALU ya presenta Y = \hex{80000000} y flags = 1001
+  (N y V), porque es combinacional. Luego las dos lecturas (canales AR y R) devuelven los flags
+  (\hex{00000009}) desde \hex{0x08} y el resultado desde \hex{0x0C}. Cada escritura tarda 4 ciclos y cada
+  lectura 3. Figura generada a partir del volcado VCD de la simulación.}
+  \label{fig:axi}
+\end{figure}
+
+\subsection{¿Los testbenches detectan errores?}
+
+Que un testbench dé 0 errores sólo sirve si es capaz de encontrarlos. Para comprobarlo se introdujeron errores
+a propósito en copias del diseño (\emph{mutaciones}) y se verificó que cada uno fuera detectado:
+
+\begin{table}[H]
+  \centering
+  \begin{tabular}{@{}lll@{}}
+    \toprule
+    \textbf{Nivel} & \textbf{Error introducido} & \textbf{Detectado} \\
+    \midrule
+    ALU    & SRA sin extensión de signo                                   & sí \\
+    IP     & flags N y Z cruzados en el port map                         & 8 errores \\
+    IP     & OP tomado de \texttt{slv\_reg2(7 downto 4)}                 & 16 errores \\
+    IP     & la lectura de \hex{0x0C} devuelve \texttt{slv\_reg3}         & 13 errores \\
+    App C  & acarreo de SUB invertido en el modelo                       & 622 fallas \\
+    \bottomrule
+  \end{tabular}
+  \caption{Mutaciones usadas para validar los testbenches y la aplicación de prueba.}
+\end{table}
+
+% ---------------------------------------------------------------- 4
+\section{Implementación: recursos y timing}
+\label{sec:timing}
+
+\subsection{Uso de recursos}
+
+\begin{table}[H]
+  \centering
+  \begin{tabular}{@{}lrrrr@{}}
+    \toprule
+    \textbf{Bloque} & \textbf{LUT} & \textbf{FF} & \textbf{BRAM} & \textbf{DSP} \\
+    \midrule
+    \texttt{alu\_ip\_0} (IP propio)       & 443 & 109 & 0 & 0 \\
+    AXI Interconnect                      & 339 & 436 & 0 & 0 \\
+    Processor System Reset                &  16 &  33 & 0 & 0 \\
+    \midrule
+    \textbf{Total}                        & \textbf{798} & \textbf{578} & 0 & 0 \\
+    \% del \texttt{xc7z010} (17\,600 LUT, 35\,200 FF) & 4,5\,\% & 1,6\,\% & 0\,\% & 0\,\% \\
+    \bottomrule
+  \end{tabular}
+  \caption{Recursos después de la implementación (\texttt{report\_utilization -hierarchical}). Se usan 282
+  \emph{slices} (6,4\,\%). El PS no ocupa lógica programable.}
+\end{table}
+
+El IP usa 109 flip-flops: son los registros del esclavo AXI (\texttt{slv\_reg0} a \texttt{slv\_reg2},
+\texttt{axi\_rdata} y las señales de control), ya que la ALU no tiene ninguno. Las 443 LUT son, en su mayoría,
+la ALU: sumador, restador, los tres desplazadores de 32 bits, los comparadores y el multiplexor del resultado.
+No usa DSP porque esta ALU no tiene multiplicación. Casi la mitad de la lógica la pone el AXI Interconnect.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.85\linewidth]{utilization_impl.png}
+  \caption{Resumen de utilización de Vivado.}
+\end{figure}
+
+\subsection{Timing}
+
+Con FCLK\_CLK0 = 100\,MHz (período de 10\,ns) el diseño cumple todas las restricciones:
+\textbf{WNS = +2,041\,ns} y WHS = +0,055\,ns, sin caminos que fallen.
+
+El camino crítico va de \texttt{slv\_reg0[31]} (el bit 31 de A) a \texttt{axi\_rdata[2]}, que es el flag Z
+leído por el bus: atraviesa la ALU y el multiplexor de lectura en 7 niveles de LUT y tarda 7,82\,ns. Tiene
+sentido: Z depende de los 32 bits del resultado, que a su vez depende del acarreo que recorre toda la suma. El
+78\,\% de esa demora es ruteo y sólo el 21\,\% es lógica. La frecuencia máxima equivalente es
+$1 / (10 - 2{,}041)\,\text{ns} \approx 125\,\text{MHz}$.
+
+Por eso no hizo falta registrar la salida de la ALU, como sí hace el ejemplo del sumador de la cátedra. Si la
+ALU tuviera un multiplicador de 32$\times$32 combinacional, el camino crítico sería mucho más largo y habría
+que segmentarla.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.9\linewidth]{timing_summary_recorte.png}
+  \caption{Design Timing Summary del diseño implementado: todas las restricciones se cumplen.}
+\end{figure}
+
+% ---------------------------------------------------------------- 5
+\section{Validación en la placa}
+
+La placa está en el servidor de la cátedra. El bitstream y el programa se cargan por JTAG a través del
+\texttt{hw\_server} remoto (\texttt{lseserver.ddns.net:3121}) desde el SDK, y la salida de la UART se lee
+conectándose por SSH al servidor y abriendo \texttt{minicom} a 115\,200 baudios. Se usó la Board01 (target
+JTAG \texttt{003017A4C8ABA}), que es la única con la UART visible en el servidor.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.85\linewidth]{placa_minicom_salida.png}
+  \caption{Salida de \texttt{alu\_app} en la placa: 13 casos fijos y 10\,000 aleatorios, sin fallas.}
+\end{figure}
+
+\subsection{Demo: para qué sirven los flags}
+
+Para mostrar los flags en uso se escribió otro programa, \texttt{alu\_demo.c}. Todas las cuentas las hace
+la ALU por el bus; el procesador solo decide qué operación pedir según los flags que devuelve, y cada resultado
+se compara con el mismo cálculo en C.
+
+\begin{description}
+  \item[Suma de 64 bits con una ALU de 32 (flag C).] Se suman las mitades bajas y, si C quedó en 1, se suma 1
+    a la mitad alta: es lo que hace la instrucción ADC de un procesador. Por ejemplo,
+    \hex{9ABCDEF0} + \hex{87654321} da \hex{22222211} con C = 1, y la mitad alta pasa a \hex{22222222}.
+  \item[Multiplicación sin multiplicador (flag Z).] Por cada bit en 1 de B se suma A desplazado a esa
+    posición, usando solo SLL, SRL, AND y ADD. El lazo termina cuando SRL deja B en cero y la ALU marca Z.
+    13 $\times$ 11 = 143 se resuelve con 16 operaciones de la ALU.
+  \item[Fibonacci hasta el desborde (flag V).] Se suman términos hasta que V avisa que el resultado ya no entra
+    en 32 bits con signo: pasa en F(47), que con signo se lee como $-1\,323\,752\,223$ (sin signo sería
+    2\,971\,215\,073).
+\end{description}
+
+La salida se ve por \texttt{minicom} y, además, el programa la copia a un buffer en memoria que
+\texttt{scripts/correr\_demo.tcl} lee por JTAG. Dio 0 errores contra C.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.8\linewidth]{demo_flags_minicom.png}
+  \caption{Salida de \texttt{alu\_demo} en la placa, vista por \texttt{minicom}.}
+\end{figure}
+
+% ---------------------------------------------------------------- 6
+\section{Medición: hardware contra software}
+
+Para cuantificar el costo de usar la ALU a través del bus se escribió un segundo programa,
+\texttt{alu\_bench.c}, que mide con el \emph{global timer} del Zynq (325\,MHz, un tick cada 3,08\,ns). Cada
+prueba se repite 10\,000 veces y se divide el total. Los resultados se leyeron de la memoria del procesador por
+JTAG.
+
+\begin{table}[H]
+  \centering
+  \begin{tabular}{@{}lrr@{}}
+    \toprule
+    \textbf{Prueba} & \textbf{Tiempo} & \textbf{Ciclos de la PL (100 MHz)} \\
+    \midrule
+    Una escritura AXI                                   & 180\,ns  & 18 \\
+    Una lectura AXI                                     & 150\,ns  & 15 \\
+    \textbf{Operación por hardware} (3 escrituras + 2 lecturas) & \textbf{840\,ns} & 84 \\
+    ADD en C, sólo el resultado                         & 6,2\,ns  & --- \\
+    \textbf{ADD en C con los flags NZCV}                & \textbf{18,5\,ns} & --- \\
+    \bottomrule
+  \end{tabular}
+  \caption{Tiempos medidos en la placa (programa compilado con \texttt{-O2}). Como control, 1000 sumas hechas
+  por hardware se compararon con el resultado en C, sin diferencias.}
+  \label{tab:bench}
+\end{table}
+
+\begin{itemize}
+  \item La operación completa por hardware tarda exactamente la suma de sus partes:
+        $3 \times 180 + 2 \times 150 = 840$\,ns.
+  \item Es \textbf{unas 45 veces más lenta} que hacer la misma suma con flags en el procesador, y unas 136
+        veces más lenta que la suma sola. En rendimiento: 1,2 millones de operaciones por segundo por
+        hardware, contra unos 54 millones en software.
+  \item En simulación, el esclavo responde una escritura en 4 ciclos y una lectura en 3 (figura~\ref{fig:axi}).
+        En la placa son 18 y 15: la diferencia es el recorrido desde el procesador, por el puerto GP0 y el
+        AXI Interconnect, hasta la PL y de vuelta, incluido el paso del dominio de reloj de la CPU (650\,MHz)
+        al de la PL (100\,MHz).
+  \item Además, la región de memoria de la PL está configurada en la MMU como \emph{Strongly Ordered}: el
+        procesador no puede superponer accesos, y cada uno espera a que termine el anterior.
+  \item La ALU no es el cuello de botella: calcula el resultado en menos de un ciclo. El tiempo se va en el bus.
+\end{itemize}
+
+% ---------------------------------------------------------------- 7
+\section{Conclusiones}
+
+Se completó el flujo entero de un periférico propio en un Zynq: diseño en VHDL, empaquetado como IP AXI4-Lite,
+simulación del componente y del bloque principal con testbenches autoverificables (validados con mutaciones),
+implementación con timing cumplido a 100\,MHz y validación en la placa remota con 10\,013 casos sin fallas.
+
+La medición deja una conclusión clara: \textbf{una ALU sola, operada palabra por palabra por AXI4-Lite, no
+conviene}. Una operación que el Cortex-A9 resuelve en pocos ciclos cuesta cinco transacciones de bus, y el
+hardware termina siendo unas 45 veces más lento. El problema no es la ALU sino la relación entre el trabajo útil
+(un ciclo de cálculo) y el costo de comunicación (84 ciclos de bus). Para que un IP en la FPGA convenga hay
+que dar vuelta esa relación:
+
+\begin{enumerate}
+  \item \textbf{Mover muchos datos por transacción.} Usar AXI-Stream alimentado por un AXI DMA desde la DDR
+        a través de los puertos HP, de modo que el costo de iniciar la transferencia se reparta entre miles de
+        datos, en lugar de pagar 840\,ns por cada uno.
+  \item \textbf{Paralelismo.} La PL corre a 100\,MHz contra 650\,MHz del procesador, así que sólo gana si hace
+        muchas cosas a la vez: varias ALUs en paralelo, o una cadena segmentada (\emph{pipeline}) que entregue
+        un resultado por ciclo.
+  \item \textbf{Operaciones caras para el procesador.} Que cada dato transferido justifique mucho cálculo:
+        filtros FIR, CRC, cifrado, multiplicar y acumular, operaciones a nivel de bit que en C llevan muchas
+        instrucciones.
+  \item \textbf{Datos que no pasan por el procesador.} Si los datos llegan directamente a la PL (un ADC, un
+        sensor, una cámara), la FPGA puede procesarlos en tiempo real y entregar al procesador sólo el
+        resultado.
+  \item \textbf{Latencia determinística.} La PL responde en un número fijo de ciclos, algo que el procesador,
+        con caché e interrupciones, no garantiza.
+\end{enumerate}
+
+Como continuación natural de este trabajo quedan dos pasos: una cadena de ALUs de 8 bits que procese cuatro
+píxeles por palabra (más trabajo por transacción) y, después, alimentarla por DMA y AXI-Stream, que es
+donde se espera que el hardware supere al software.
+
+% ---------------------------------------------------------------- 8
+\section{Herramientas utilizadas}
+
+\begin{itemize}
+  \item Vivado y SDK 2018.1 (Xilinx): diseño, simulación con XSim, implementación y software.
+  \item Placa Arty Z7-10 remota en el servidor de la cátedra, con \texttt{hw\_server} y \texttt{minicom}.
+  \item \textbf{Asistente de IA (Claude, de Anthropic).} Se usó como apoyo durante todo el trabajo. Generó los
+        testbenches (\texttt{alu\_tb.vhd} y \texttt{alu\_ip\_tb.vhd}), la aplicación de prueba
+        \texttt{alu\_app.c}, el programa de medición \texttt{alu\_bench.c}, el programa de demostración de los flags
+        \texttt{alu\_demo.c}, los scripts de simulación y de carga
+        en la placa, y ayudó a depurar el flujo de Vivado y del SDK. La ALU viene del trabajo de la materia
+        Circuitos Lógicos Programables; el mapa de registros, la instancia de la ALU dentro del IP, el
+        multiplexor de lectura y el armado del sistema en Vivado los hizo el autor, que revisó y puede explicar
+        todo el código generado.
+\end{itemize}
+
+\end{document}

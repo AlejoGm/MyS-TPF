@@ -1,0 +1,32 @@
+
+=== Demos de flags con la ALU de la FPGA ===
+
+-- Demo 1: suma de 64 bits con una ALU de 32 (flag C) --
+  00000000_FFFFFFFF + 00000000_00000001
+    baja: FFFFFFFF + 00000001 = 00000000  C=1
+    alta: 00000000 + 00000000 + 1 = 00000001
+    resultado 00000001_00000000  OK
+  12345678_9ABCDEF0 + 0FEDCBA9_87654321
+    baja: 9ABCDEF0 + 87654321 = 22222211  C=1
+    alta: 12345678 + 0FEDCBA9 + 1 = 22222222
+    resultado 22222222_22222211  OK
+
+-- Demo 2: multiplicar sin multiplicador (SLL, SRL, AND, ADD; flag Z) --
+  13 x 11
+    bit de B = 1  -> R = R + A = 13   (A = 13)
+    bit de B = 1  -> R = R + A = 39   (A = 26)
+    bit de B = 0  -> R queda    = 39   (A = 52)
+    bit de B = 1  -> R = R + A = 143   (A = 104)
+    resultado 143 con 16 operaciones de la ALU  OK
+  1234 x 5678
+    resultado 7006652 con 47 operaciones de la ALU  OK
+
+-- Demo 3: Fibonacci hasta el desborde (flag V) --
+  F(43) = 433494437   V=0
+  F(44) = 701408733   V=0
+  F(45) = 1134903170   V=0
+  F(46) = 1836311903   V=0
+  F(47) = -1323752223   V=1: no entra en 32 bits con signo
+    (sin signo seria 2971215073)  OK
+
+Errores contra C: 0
