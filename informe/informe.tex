@@ -386,8 +386,9 @@ Con FCLK\_CLK0 = 100\,MHz (período de 10\,ns) el diseño cumple todas las restr
 \textbf{WNS = +2,041\,ns} y WHS = +0,055\,ns, sin caminos que fallen.
 
 El camino crítico va de \texttt{slv\_reg0[31]} (el bit 31 de A) a \texttt{axi\_rdata[2]}, que es el flag Z
-leído por el bus: atraviesa la ALU y el multiplexor de lectura en 7 niveles de LUT y tarda 7,82\,ns. Tiene
-sentido: Z depende de los 32 bits del resultado, que a su vez depende del acarreo que recorre toda la suma. El
+leído por el bus: atraviesa la ALU y el multiplexor de lectura en 7 niveles de LUT y tarda 7,82\,ns. No usa la
+cadena de acarreo (no pasa por ninguna celda CARRY4): arranca en el bit de signo de A, que tiene un \emph{fan-out}
+de 51 porque lo usan varias operaciones de la ALU, y termina en Z, que junta los 32 bits del resultado. El
 78\,\% de esa demora es ruteo y sólo el 21\,\% es lógica. La frecuencia máxima equivalente es
 $1 / (10 - 2{,}041)\,\text{ns} \approx 125\,\text{MHz}$.
 
